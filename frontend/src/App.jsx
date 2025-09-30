@@ -1,67 +1,71 @@
-import React, { useState, useEffect } from "react";
-import axios from "axios";
+import React, { useEffect, useCallback, useMemo } from 'react';
+import { Routes, Route, Link } from 'react-router-dom';
+import TaskList from './components/TaskList';
+import TaskView from './components/TaskView';
+import useStore from './store';
+import { debounce, PerformanceMonitor } from './utils/performance';
+import './App.css';
 
-export default function App() {
-  const [desc, setDesc] = useState("");
-  const [task, setTask] = useState(null);
-  const [taskId, setTaskId] = useState("");
-  const [md, setMd] = useState("");
-  const [files, setFiles] = useState([]);
-  const [allowDanger, setAllowDanger] = useState(false);
-
-  async function createTask() {
-    const resp = await axios.post("/api/task/create", { description: desc });
-    setTask(resp.data.state);
-    setTaskId(resp.data.taskId);
-    fetchMd(resp.data.taskId);
-    fetchFiles(resp.data.taskId);
-  }
-
-  async function fetchMd(id) {
-    const r = await axios.get(`/api/task/${id}`);
-    setMd(r.data.markdown);
-  }
-  async function fetchFiles(id) {
-    const r = await axios.get(`/api/task/${id}/files`);
-    setFiles(r.data.files);
-  }
-
-  async function runStep() {
-    const r = await axios.post(`/api/task/${taskId}/run`, { max_steps: 1, allow_danger: allowDanger });
-    setTask(r.data.state);
-    fetchMd(taskId);
-    fetchFiles(taskId);
-  }
-
-  async function pauseTask() {
-    await axios.post(`/api/task/${taskId}/pause`);
-    const r = await axios.get(`/api/task/${taskId}`);
-    setTask(r.data.state);
-  }
+function App() {
+  const { fetchTasks } = useStore();
+  
+  // 优化的轮询逻辑，使用防抖和性能监控
+  const debouncedFetch = useMemo(
+    () => debounce((force = false) => {
+      PerformanceMonitor.mark('fetchTasks-start');
+      fetchTasks(force);
+      PerformanceMonitor.measure('fetchTasks', 'fetchTasks-start');
+    }, 1000),
+    [fetchTasks]
+  );
+  
+  // 初始化加载任务并设置定期轮询
+  useEffect(() => {
+    PerformanceMonitor.mark('App-mount-start');
+    
+    // 首次加载任务列表
+    debouncedFetch(true);
+    
+    // 设置智能轮询，使用更长的间隔和条件检查
+    const intervalId = setInterval(() => {
+      // 只在页面可见时轮询
+      if (!document.hidden) {
+        debouncedFetch(false);
+      }
+    }, 15000); // 增加到15秒轮询
+    
+    // 组件卸载时清除定时器
+    return () => {
+      clearInterval(intervalId);
+      PerformanceMonitor.measure('App-mount', 'App-mount-start');
+    };
+  }, [debouncedFetch]);
+  
+  // 监听页面可见性变化
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        debouncedFetch(false);
+      }
+    };
+    
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+  }, [debouncedFetch]);
 
   return (
-    <div style={{ padding: 20 }}>
-      <h1>Auto Coder</h1>
-      <div>
-        <textarea rows={6} cols={80} value={desc} onChange={e=>setDesc(e.target.value)} placeholder="描述你的需求..." />
-      </div>
-      <button onClick={createTask}>创建任务</button>
-      <hr/>
-      {task && (
-        <>
-          <h2>{task.title} ({task.id})</h2>
-          <div>Status: {task.status} | CurrentStep: {task.currentStep}/{task.steps.length}</div>
-          <button onClick={runStep}>执行一步</button>
-          <button onClick={pauseTask}>暂停</button>
-          <label style={{ marginLeft:10 }}>
-            <input type="checkbox" checked={allowDanger} onChange={e=>setAllowDanger(e.target.checked)} /> 允许危险操作
-          </label>
-          <h3>Task.md</h3>
-          <pre style={{ background:"#f6f6f6", padding:10, maxHeight:300, overflow:"auto" }}>{md}</pre>
-          <h3>Workspace Files</h3>
-          <ul>{files.map(f=> <li key={f}>{f}</li>)}</ul>
-        </>
-      )}
+    <div className="app-container">
+      <header className="app-header">
+        <Link to="/" className="header-link"><h1>Chatbot Auto Coder</h1></Link>
+      </header>
+      <main className="app-main">
+        <Routes>
+          <Route path="/" element={<TaskList />} />
+          <Route path="/task/:taskId" element={<TaskView />} />
+        </Routes>
+      </main>
     </div>
   );
 }
+
+export default App;

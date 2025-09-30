@@ -1,206 +1,501 @@
-import React, { useState, useEffect } from 'react';
-import { useParams, Link } from 'react-router-dom';
+import React, { useState, useCallback, useEffect } from 'react';
+import { useParams, useNavigate, Link } from 'react-router-dom';
+import useStore from '../store';
+import LogPanel from './LogPanel';
+import Workspace from './Workspace';
+import axiosInstance from '../utils/axiosConfig.js'; // 使用统一的axios配置
+import websocketService from '../utils/websocketService.js'; // WebSocket服务
 import './TaskView.css';
 
-function TaskView({ tasks, loading }) {
-  const { taskId } = useParams();
-  const [task, setTask] = useState(null);
-  const [error, setError] = useState(null);
-  const [localLoading, setLocalLoading] = useState(true);
+// 简单的防抖实现
+function debounce(func, wait) {
+  let timeout;
+  return function executedFunction(...args) {
+    const later = () => {
+      clearTimeout(timeout);
+      func(...args);
+    };
+    clearTimeout(timeout);
+    timeout = setTimeout(later, wait);
+  };
+}
 
-  // 从任务列表中查找任务或从 API 获取
+// 模态框组件
+const Modal = ({ show, onClose, title, children, className = '' }) => {
+  if (!show) return null;
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className={`modal-content ${className}`} onClick={e => e.stopPropagation()}>
+        <div className="modal-header">
+          <h4>{title}</h4>
+          <button className="modal-close-btn" onClick={onClose}>&times;</button>
+        </div>
+        <div className="modal-body">{children}</div>
+      </div>
+    </div>
+  );
+};
+
+function TaskView() {
+  const { taskId } = useParams();
+  const navigate = useNavigate();
+
+  // 从Zustand store获取状态和操作
+  const {
+    currentTask,
+    currentTaskMarkdown,
+    currentTaskFiles,
+    currentTaskLogs,
+    maxSteps,
+    isLoading,
+    error,
+    fetchTaskDetails,
+    fetchConfig,
+    clearLogs,
+    runTask,
+    pauseTask,
+    cancelTask,
+    confirmAction,
+    createTask,
+    resetError,
+    setUserTyping,
+    addLog,
+    fetchFileContent
+  } = useStore();
+
+  // 本地状态
+  const [localMaxSteps, setLocalMaxSteps] = useState(1);
+  const [allowDanger, setAllowDanger] = useState(false);
+  const [autoRun, setAutoRun] = useState(false);
+  const [blockedAction, setBlockedAction] = useState(null);
+  const [showFileModal, setShowFileModal] = useState(false);
+  const [fileContent, setFileContent] = useState({ name: '', content: '' });
+  const [newTaskTitle, setNewTaskTitle] = useState('');
+  const [newTaskDescription, setNewTaskDescription] = useState('');
+
+  // 防抖设置用户输入状态
+  const debouncedSetUserTypingFalse = useCallback(
+    debounce(() => setUserTyping(false), 1000),
+    [setUserTyping]
+  );
+
+  // 获取状态显示文本
+  const getStatusText = useCallback((status) => {
+    const statusMap = {
+      pending: '待处理',
+      running: '运行中',
+      completed: '已完成',
+      failed: '失败',
+      cancelled: '已取消',
+      blocked: '已阻塞'
+    };
+    return statusMap[status] || status;
+  }, []);
+
+  // 加载任务详情和配置
   useEffect(() => {
-    const fetchTask = async () => {
-      // 首先尝试从传入的任务列表中查找
-      const foundTask = tasks.find(t => t.id === taskId);
-      
-      if (foundTask) {
-        setTask(foundTask);
-        setLocalLoading(false);
-        return;
-      }
-      
-      // 如果在列表中找不到，则从 API 获取
-      try {
-        setLocalLoading(true);
-        const response = await fetch(`http://localhost:3000/api/tasks/${taskId}`);
+    // 获取配置信息
+    fetchConfig();
+    
+    if (taskId && taskId !== 'new') {
+      fetchTaskDetails(taskId);
+      clearLogs();
+    }
+  }, [taskId, fetchTaskDetails, clearLogs, fetchConfig]);
+
+  // 初始化本地最大步骤为后端配置值
+  useEffect(() => {
+    setLocalMaxSteps(maxSteps);
+  }, [maxSteps]);
+
+  // WebSocket连接管理
+  useEffect(() => {
+    // 只有在查看现有任务时才建立WebSocket连接
+    if (taskId && taskId !== 'new') {
+      // 处理接收到的WebSocket消息
+      const handleWebSocketMessage = (data) => {
+        console.log('处理WebSocket消息:', data);
         
-        if (!response.ok) {
-          throw new Error(`API 请求失败: ${response.status}`);
+        // 处理所有类型的日志消息
+        if (data.msg) {
+          // 根据消息类型设置日志类型
+          let logType = 'info';
+          if (data.type === 'stderr' || data.type === 'error') {
+            logType = 'error';
+          } else if (data.type === 'system') {
+            logType = 'system';
+          } else if (data.type === 'stdout') {
+            logType = 'info';
+          }
+          
+          // 将接收到的日志添加到store中
+          addLog({
+            type: logType,
+            msg: data.msg,
+            timestamp: data.timestamp || Date.now()
+          });
+        } else if (data.type === 'status' && data.status) {
+          // 可以在这里处理任务状态更新
+          console.log(`任务状态更新: ${data.status}`);
         }
-        
-        const data = await response.json();
-        setTask(data);
-        setError(null);
-      } catch (err) {
-        setError(`获取任务失败: ${err.message}`);
-      } finally {
-        setLocalLoading(false);
+      };
+
+      const handleWebSocketError = (error) => {
+        console.error('WebSocket连接错误:', error);
+        addLog({
+          type: 'error',
+          msg: `WebSocket连接失败: ${error.message || '未知错误'}`,
+          timestamp: Date.now()
+        });
+      };
+
+      const handleWebSocketClose = (event) => {
+        console.log('WebSocket连接关闭:', event.code, event.reason);
+        addLog({
+          type: 'system',
+          msg: `日志连接已关闭`,
+          timestamp: Date.now()
+        });
+      };
+
+      // 建立WebSocket连接
+      websocketService.connect(
+        taskId,
+        handleWebSocketMessage,
+        handleWebSocketError,
+        handleWebSocketClose
+      );
+
+      // 组件卸载时断开连接
+      return () => {
+        websocketService.disconnect();
+      };
+    }
+  }, [taskId, addLog]);
+
+  // 自动运行逻辑
+  useEffect(() => {
+    let timer;
+    if (autoRun && currentTask && currentTask.status === 'running' && !isLoading && !blockedAction) {
+      timer = setTimeout(() => runTask(taskId, localMaxSteps, allowDanger), 2000);
+    }
+    return () => clearTimeout(timer);
+  }, [autoRun, currentTask, isLoading, blockedAction, taskId, localMaxSteps, allowDanger, runTask]);
+
+  // 处理后端的阻塞操作
+  useEffect(() => {
+    if (currentTask && currentTask.status === 'blocked' && currentTask.blockedAction) {
+      console.log(`任务 ${taskId} 被阻塞，需要确认操作:`, currentTask.blockedAction);
+      setBlockedAction(currentTask.blockedAction);
+      setAutoRun(false); // 在阻塞操作时停止自动运行
+    } else if (currentTask && currentTask.status !== 'blocked') {
+      setBlockedAction(null);
+    }
+  }, [currentTask]);
+
+  // 处理文件点击显示文件内容模态框
+  const handleFileClick = useCallback(async (filePath) => {
+    try {
+      console.log(`Fetching content for file ${filePath} in task ${taskId}`);
+      // 使用统一的axios配置
+      const response = await axiosInstance.get(`/task/${taskId}/files/${encodeURIComponent(filePath)}`);
+      console.log(`Successfully fetched file ${filePath}`, response.data);
+      
+      // 确保content字段存在，如果不存在则使用空字符串
+      const content = response.data.content || '';
+      
+      setFileContent({
+        name: filePath,
+        content: content
+      });
+      setShowFileModal(true);
+    } catch (err) {
+      console.error('获取文件内容失败:', err);
+      console.error('错误详情:', err.response?.data || err.message);
+      
+      // 显示错误信息给用户
+      addLog({
+        type: 'error',
+        msg: `无法预览文件 ${filePath}: ${err.response?.data?.error || err.message}`,
+        timestamp: Date.now()
+      });
+    }
+  }, [taskId, addLog]);
+
+  // 处理新任务创建
+  const handleCreateTask = useCallback(async () => {
+    if (!newTaskTitle.trim()) {
+      alert('任务标题是必需的');
+      return;
+    }
+    
+    try {
+      console.log('准备创建新任务:', {
+        title: newTaskTitle,
+        description: newTaskDescription
+      });
+      
+      // 确保与后端API匹配：只传递description字段
+      // 注意：后端只接受description参数，但我们在前端可以将title和description合并
+      const taskDescription = newTaskDescription ? 
+        `${newTaskTitle}\n\n${newTaskDescription}` : 
+        newTaskTitle;
+      
+      const task = await createTask({
+        description: taskDescription
+      });
+      
+      // 防御性编程：检查task是否存在且有taskId属性（后端返回的是taskId而不是id）
+      if (task && task.taskId) {
+        console.log(`任务创建成功，ID: ${task.taskId}`);
+        navigate(`/task/${task.taskId}`); // 修复路由路径，与App.jsx中的路由配置保持一致
+      } else {
+        console.warn('创建任务后返回的数据格式不正确:', task);
+        // 不导航，保留在当前页面显示错误信息
+      }
+    } catch (err) {
+      console.error('创建任务失败:', err.message);
+    }
+  }, [newTaskTitle, newTaskDescription, createTask, navigate]);
+
+  // 组件卸载时清除错误
+  useEffect(() => {
+    return () => {
+      if (error) {
+        resetError();
       }
     };
+  }, [error, resetError]);
 
-    fetchTask();
-  }, [taskId, tasks]);
-
-  // 获取任务状态的显示文本和样式
-  const getStatusInfo = (status) => {
-    switch (status) {
-      case 'pending':
-        return { text: '等待中', className: 'status-pending' };
-      case 'running':
-        return { text: '运行中', className: 'status-running' };
-      case 'completed':
-        return { text: '已完成', className: 'status-completed' };
-      case 'failed':
-        return { text: '失败', className: 'status-failed' };
-      case 'cancelled':
-        return { text: '已取消', className: 'status-cancelled' };
-      default:
-        return { text: status, className: '' };
-    }
-  };
-
-  if (loading || localLoading) {
-    return <div className="loading">加载中...</div>;
-  }
-
-  if (error) {
+  // 创建新任务视图
+  if (taskId === 'new') {
     return (
-      <div className="error">
-        <p>{error}</p>
-        <Link to="/" className="back-button">返回任务列表</Link>
+      <div className="task-view-container">
+        <Link to="/" className="back-to-list-link">&larr; 返回任务列表</Link>
+        
+        <div className="task-header">
+          <h2>创建新任务</h2>
+        </div>
+        
+        {error && (
+          <div className="error-message">{error}</div>
+        )}
+        
+        <div className="new-task-form">
+          <div className="form-group">
+            <label htmlFor="taskTitle">标题:</label>
+            <input
+              type="text"
+              id="taskTitle"
+              value={newTaskTitle}
+              onChange={(e) => {
+                setNewTaskTitle(e.target.value);
+                setUserTyping(true);
+                debouncedSetUserTypingFalse();
+              }}
+              placeholder="请输入任务标题"
+              disabled={isLoading}
+            />
+          </div>
+          
+          <div className="form-group">
+            <label htmlFor="taskDescription">描述:</label>
+            <textarea
+              id="taskDescription"
+              value={newTaskDescription}
+              onChange={(e) => {
+                setNewTaskDescription(e.target.value);
+                setUserTyping(true);
+                debouncedSetUserTypingFalse();
+              }}
+              placeholder="请输入任务描述"
+              rows={6}
+              disabled={isLoading}
+            />
+          </div>
+          
+          <button 
+            onClick={handleCreateTask} 
+            disabled={isLoading || !newTaskTitle.trim()}
+            className="create-task-btn"
+          >
+            {isLoading ? '创建中...' : '创建任务'}
+          </button>
+        </div>
       </div>
     );
   }
 
-  if (!task) {
+  // 加载状态
+  if (!currentTask) {
     return (
-      <div className="not-found">
-        <p>找不到任务 ID: {taskId}</p>
-        <Link to="/" className="back-button">返回任务列表</Link>
+      <div className="task-view-container">
+        <div className="loading-container">
+          <div className="loading-spinner"></div>
+          <p>正在加载任务...</p>
+        </div>
       </div>
     );
   }
 
-  const statusInfo = getStatusInfo(task.status);
+  const isRunning = currentTask.status === 'running';
+  const isBlocked = currentTask.status === 'blocked';
 
   return (
-    <div className="task-view">
-      <div className="task-view-header">
-        <h2>任务详情</h2>
-        <Link to="/" className="back-button">返回任务列表</Link>
-      </div>
+    <div className="task-view-container">
+      <Link to="/" className="back-to-list-link">&larr; 返回任务列表</Link>
       
-      <div className="task-details">
-        <div className="detail-row">
-          <span className="detail-label">ID:</span>
-          <span className="detail-value">{task.id}</span>
-        </div>
-        
-        <div className="detail-row">
-          <span className="detail-label">类型:</span>
-          <span className="detail-value">{task.type || '未知'}</span>
-        </div>
-        
-        <div className="detail-row">
-          <span className="detail-label">状态:</span>
-          <span className={`detail-value status ${statusInfo.className}`}>
-            {statusInfo.text}
-          </span>
-        </div>
-        
-        <div className="detail-row">
-          <span className="detail-label">创建时间:</span>
-          <span className="detail-value">
-            {new Date(task.createdAt).toLocaleString()}
-          </span>
-        </div>
-        
-        {task.startedAt && (
-          <div className="detail-row">
-            <span className="detail-label">开始时间:</span>
-            <span className="detail-value">
-              {new Date(task.startedAt).toLocaleString()}
-            </span>
-          </div>
-        )}
-        
-        {task.completedAt && (
-          <div className="detail-row">
-            <span className="detail-label">完成时间:</span>
-            <span className="detail-value">
-              {new Date(task.completedAt).toLocaleString()}
-            </span>
-          </div>
-        )}
-      </div>
+      {error && (
+        <div className="error-message">{error}</div>
+      )}
       
-      {/* 任务内容 */}
-      <div className="task-content">
-        <h3>任务内容</h3>
-        {task.type === 'llm_request' && (
-          <div className="llm-request">
-            <h4>提示内容</h4>
-            <pre>{JSON.stringify(task.prompt, null, 2)}</pre>
-            
-            {task.options && (
-              <>
-                <h4>选项</h4>
-                <pre>{JSON.stringify(task.options, null, 2)}</pre>
-              </>
-            )}
-          </div>
-        )}
-        
-        {task.type === 'file_operation' && (
-          <div className="file-operation">
-            <h4>文件操作: {task.operation}</h4>
-            <p>文件路径: {task.filePath}</p>
-            {task.content && (
-              <>
-                <h4>文件内容</h4>
-                <pre>{task.content}</pre>
-              </>
-            )}
-          </div>
-        )}
-        
-        {task.type === 'command_execution' && (
-          <div className="command-execution">
-            <h4>命令</h4>
-            <pre>{task.command}</pre>
-          </div>
-        )}
-        
-        {task.type === 'mcp_action' && (
-          <div className="mcp-action">
-            <h4>MCP 动作: {task.action}</h4>
-            {task.params && (
-              <>
-                <h4>参数</h4>
-                <pre>{JSON.stringify(task.params, null, 2)}</pre>
-              </>
-            )}
-          </div>
-        )}
+      <div className="task-header">
+        <h2>{currentTask.title}</h2>
+        <div className={`status-badge status-${currentTask.status}`}>{getStatusText(currentTask.status)}</div>
       </div>
-      
-      {/* 任务结果 */}
-      {(task.status === 'completed' || task.status === 'failed') && (
-        <div className="task-result">
-          <h3>任务结果</h3>
-          {task.status === 'completed' && task.result && (
-            <pre>{JSON.stringify(task.result, null, 2)}</pre>
-          )}
-          
-          {task.status === 'failed' && task.error && (
-            <div className="error-message">
-              <h4>错误信息</h4>
-              <pre>{task.error}</pre>
-            </div>
-          )}
+
+      {autoRun && isRunning && (
+        <div className="autorun-indicator">
+          <span className="autorun-spinner"></span>
+          <span>自动运行中...</span>
         </div>
       )}
+
+      <div className="controls-panel">
+        <button 
+          className="control-btn run-btn"
+          onClick={() => runTask(taskId, localMaxSteps, allowDanger)} 
+          disabled={isLoading || isBlocked || isRunning}
+          title="运行任务"
+        >
+          运行
+        </button>
+        <button 
+          className="control-btn pause-btn"
+          onClick={() => pauseTask(taskId)} 
+          disabled={isLoading || !isRunning}
+          title="暂停任务"
+        >
+          暂停
+        </button>
+        <button 
+          className="control-btn cancel-btn"
+          onClick={() => cancelTask(taskId)} 
+          disabled={isLoading || currentTask.status === 'completed' || currentTask.status === 'cancelled'}
+          title="取消任务"
+        >
+          取消
+        </button>
+        
+        <label className="control-checkbox">
+          <input 
+            type="checkbox" 
+            checked={autoRun} 
+            onChange={e => setAutoRun(e.target.checked)} 
+            disabled={isLoading || isBlocked || !isRunning} 
+          />
+          <span className="checkbox-label">自动运行</span>
+        </label>
+        
+        <div className="control-group">
+          <label htmlFor="maxSteps">最大步骤:</label>
+          <input 
+            type="number" 
+            id="maxSteps"
+            value={localMaxSteps} 
+            onChange={e => setLocalMaxSteps(parseInt(e.target.value) || 1)} 
+            min="1" 
+            max={maxSteps}
+            disabled={isLoading || isBlocked || isRunning} 
+          />
+        </div>
+        
+        <label className="control-checkbox">
+          <input 
+            type="checkbox" 
+            checked={allowDanger} 
+            onChange={e => setAllowDanger(e.target.checked)} 
+            disabled={isLoading || isBlocked || isRunning} 
+          />
+          <span className="checkbox-label">允许危险操作</span>
+        </label>
+      </div>
+
+      {isBlocked && blockedAction && (
+        <div className="confirmation-panel">
+          <h3 className="panel-title">危险操作需要确认</h3>
+          <div className="confirmation-details">
+            <p><strong>类型:</strong> {blockedAction.type}</p>
+            <p><strong>描述:</strong> {blockedAction.desc}</p>
+            
+            {blockedAction.type === 'run_cmd' && (
+              <div className="code-section">
+                <strong>命令:</strong>
+                <pre className="code-block"><code>$ {blockedAction.params.cmd}</code></pre>
+              </div>
+            )}
+            
+            {blockedAction.type === 'write_file' && (
+              <div className="code-section">
+                <p><strong>文件路径:</strong> {blockedAction.params.path}</p>
+                <strong>要写入的内容:</strong>
+                <pre className="code-block">{blockedAction.params.content}</pre>
+              </div>
+            )}
+          </div>
+          
+          <div className="confirmation-actions">
+            <button 
+              className="confirm-btn"
+              onClick={() => confirmAction(taskId, true)} 
+              disabled={isLoading}
+            >
+              确认
+            </button>
+            <button 
+              className="reject-btn"
+              onClick={() => confirmAction(taskId, false)} 
+              disabled={isLoading}
+            >
+              拒绝
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="main-content-grid">
+        <div className="left-pane">
+          <div className="content-card">
+            <h3 className="card-title">计划 (task.md)</h3>
+            <div className="content-box">
+              <pre className="markdown-content">{currentTaskMarkdown || '暂无计划内容'}</pre>
+            </div>
+          </div>
+          
+          <div className="content-card">
+            <h3 className="card-title">工作区</h3>
+            <Workspace files={currentTaskFiles} onFileClick={handleFileClick} />
+          </div>
+        </div>
+
+        <div className="right-pane">
+          <div className="content-card">
+            <h3 className="card-title">日志</h3>
+            <div className="log-panel-container">
+              <LogPanel logs={currentTaskLogs} />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <Modal 
+        show={showFileModal} 
+        onClose={() => setShowFileModal(false)} 
+        title={fileContent.name} 
+        className="file-view-modal"
+      >
+        <pre className="file-content">{fileContent.content}</pre>
+      </Modal>
     </div>
   );
 }

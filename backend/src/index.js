@@ -1,135 +1,88 @@
 import express from "express";
 import bodyParser from "body-parser";
+import http from "http";
 import config from "./config.js";
+import { startAllMCPs, stopAllMCPs } from "./mcp/mcp-manager.js";
 import { createProvider } from "./llm/provider.js";
-import { newTaskFromPlan, readTaskState, writeTaskState, appendToMarkdown } from "./tasks/taskManager.js";
-import { executeActions } from "./executor/executor.js";
-import { listWorkspaceFiles, workspaceDir } from "./utils.js";
-import { recordAudit } from "./audit.js";
+import { configureRoutes } from "./routes.js";
+import { initializeWebSocket, broadcastLog } from "./websocket.js";
+import { setupSecurity } from "./middleware/security.js";
+import { errorHandler, notFoundHandler } from "./middleware/errorHandler.js";
+import { logger } from "./utils/logger.js";
 
 const app = express();
-app.use(bodyParser.json());
+const server = http.createServer(app);
 
-let llm;
-(async () => {
-  llm = await createProvider(config);
-})();
-
-// create task -> LLM decompose
-app.post("/task/create", async (req, res) => {
-  try {
-    const { description } = req.body;
-    if (!description) return res.status(400).json({ error: "description required" });
-    const plan = await llm.decomposeTask(description);
-    const { taskId, state } = await newTaskFromPlan(plan, description);
-    res.json({ taskId, state });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: err.message });
+// Validate required environment variables
+function validateEnvironment() {
+  const required = ['DEEPSEEK_API_KEY'];
+  const missing = required.filter(key => !process.env[key]);
+  
+  if (missing.length > 0) {
+    logger.error(`Missing required environment variables: ${missing.join(', ')}`);
+    process.exit(1);
   }
-});
-
-// get task
-app.get("/task/:id", (req, res) => {
-  const id = req.params.id;
-  const st = readTaskState(id);
-  if (!st) return res.status(404).json({ error: "not found" });
-  res.json({ state: st, markdown: (awaitReadMd(id)) });
-});
-
-import { existsSync, readFileSync } from 'fs';
-
-function awaitReadMd(taskId) {
-  try {
-    const p = `${workspaceDir(taskId)}/../task.md`.replace(/\/workspace\/\.\./,"/..");
-  } catch (e){}
-  const path = `${config.dataDir}/${taskId}/task.md`;
-  const md = existsSync(path) ? readFileSync(path, 'utf8') : "";
-  return md;
 }
 
-// run steps
-app.post("/task/:id/run", async (req, res) => {
+// --- Middleware ---
+setupSecurity(app);
+app.use(bodyParser.json({ limit: '10mb' }));
+app.use(bodyParser.urlencoded({ extended: true, limit: '10mb' }));
+
+// --- Initialization ---
+let llm;
+let wss;
+
+(async () => {
+  logger.info("=== Backend Service Starting ===");
+  
+  // Validate environment variables
+  validateEnvironment();
+  
+  // Initialize WebSocket server
+  wss = initializeWebSocket(server);
+  startAllMCPs();
+
   try {
-    const taskId = req.params.id;
-    const st = readTaskState(taskId);
-    if (!st) return res.status(404).json({ error: "task not found" });
-    const maxSteps = parseInt(req.body.max_steps || 1, 10);
-    const allowDanger = !!req.body.allow_danger;
-
-    st.status = "running";
-    writeTaskState(taskId, st);
-
-    const results = [];
-    for (let i = 0; i < maxSteps; i++) {
-      if (st.currentStep >= st.steps.length) {
-        st.status = "done";
-        writeTaskState(taskId, st);
-        break;
-      }
-      const step = st.steps[st.currentStep];
-      // build context snapshot
-      const contextText = `workspace files: ${JSON.stringify(listWorkspaceFiles(taskId))}\n\nrecent logs:\n${(st.logs||[]).slice(-50).join("\n")}`;
-      // plan actions
-      const actions = await llm.planActions(step.title, step.description, contextText);
-
-      // execute
-      const execRes = await executeActions(taskId, actions, { allowDanger });
-      st.logs.push(`Step ${st.currentStep}: ${step.title} -> ${JSON.stringify(execRes.logs || execRes)}`);
-      if (execRes.blocked) {
-        // blocked, ask for confirmation
-        st.status = "paused";
-        writeTaskState(taskId, st);
-        results.push({ stepIndex: st.currentStep, blocked: true, blockedAction: execRes.blockedAction || null });
-        break;
-      } else {
-        st.currentStep += 1;
-        if (st.currentStep >= st.steps.length) st.status = "done";
-        writeTaskState(taskId, st);
-        results.push({ stepIndex: st.currentStep - 1, blocked: false, logs: execRes.logs });
-      }
-    }
-    recordAudit("task_run", { taskId, maxSteps, allowDanger });
-    res.json({ taskId, results, state: readTaskState(taskId) });
+    llm = await createProvider(config);
+    logger.info(`[LLM] Provider initialized successfully.`);
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: err.message });
+    logger.error(`[LLM] Failed to initialize provider: ${err.message}`);
+    process.exit(1);
   }
+
+  // Pass dependencies to the router
+  configureRoutes(app, llm, broadcastLog);
+  
+  // 404 handler (must be after routes)
+  app.use(notFoundHandler);
+  
+  // Global error handler (must be last)
+  app.use(errorHandler);
+
+})();
+
+// --- Server Startup ---
+server.listen(config.port, () => {
+  console.log(`🚀 Backend server listening at http://127.0.0.1:${config.port}`);
 });
 
-// pause
-app.post("/task/:id/pause", (req, res) => {
-  const id = req.params.id;
-  const st = readTaskState(id);
-  if (!st) return res.status(404).json({ error: "not found" });
-  st.status = "paused";
-  writeTaskState(id, st);
-  recordAudit("task_pause", { taskId: id });
-  res.json({ ok: true });
-});
-
-// list files
-app.get("/task/:id/files", (req, res) => {
-  const id = req.params.id;
-  const st = readTaskState(id);
-  if (!st) return res.status(404).json({ error: "not found" });
-  res.json({ files: listWorkspaceFiles(id) });
-});
-
-// read file
-app.get("/task/:id/file", (req, res) => {
-  const id = req.params.id;
-  const fp = req.query.path;
-  const { safePath } = import('./utils.js');
-  try {
-    const p = safePath(id, fp);
-    const content = require('fs').existsSync(p) ? require('fs').readFileSync(p, 'utf8') : "";
-    res.json({ content });
-  } catch (err) {
-    res.status(400).json({ error: err.message });
-  }
-});
-
-app.listen(config.port, () => {
-  console.log(`Backend listening at http://127.0.0.1:${config.port}`);
+// --- Graceful Shutdown ---
+process.on('SIGINT', async () => {
+  console.log('\n[Backend] Shutting down gracefully...');
+  
+  // 先停止所有MCP服务器
+  await stopAllMCPs();
+  
+  // 然后关闭HTTP服务器
+  server.close(() => {
+    console.log('[Backend] Server closed.');
+    process.exit(0);
+  });
+  
+  // 设置超时，如果10秒内没有正常关闭，强制退出
+  setTimeout(() => {
+    console.log('[Backend] Forcing shutdown after timeout...');
+    process.exit(1);
+  }, 10000);
 });

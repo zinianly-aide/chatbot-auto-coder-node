@@ -1,80 +1,104 @@
-import React from 'react';
+import React, { memo, useMemo, useCallback } from 'react';
+import useStore from '../store';
 import { Link } from 'react-router-dom';
+import { PerformanceMonitor } from '../utils/performance';
 import './TaskList.css';
 
-function TaskList({ tasks, loading, cancelTask }) {
-  if (loading && tasks.length === 0) {
-    return <div className="loading">加载中...</div>;
-  }
-
-  if (tasks.length === 0) {
-    return <div className="empty-list">暂无任务，请创建新任务</div>;
-  }
-
-  // 按创建时间排序，最新的在前面
-  const sortedTasks = [...tasks].sort((a, b) => 
-    new Date(b.createdAt) - new Date(a.createdAt)
+// Memoized task item component to prevent unnecessary re-renders
+const TaskItem = memo(({ task }) => {
+  const taskId = task?.taskId || task?.id || 'unknown';
+  const title = task?.title || '无标题任务';
+  const description = task?.description?.substring(0, 100) || '';
+  const status = task?.status || 'unknown';
+  
+  return (
+    <Link to={`/task/${taskId}`} className="task-item-link">
+      <div className="task-item">
+        <div className="task-info">
+          <h3>{title}</h3>
+          <p className="task-description">{description}...</p>
+        </div>
+        <span className={`status-badge status-${status}`}>
+          {getStatusText(status)}
+        </span>
+      </div>
+    </Link>
   );
+});
 
-  // 获取任务状态的显示文本和样式
-  const getStatusInfo = (status) => {
-    switch (status) {
-      case 'pending':
-        return { text: '等待中', className: 'status-pending' };
-      case 'running':
-        return { text: '运行中', className: 'status-running' };
-      case 'completed':
-        return { text: '已完成', className: 'status-completed' };
-      case 'failed':
-        return { text: '失败', className: 'status-failed' };
-      case 'cancelled':
-        return { text: '已取消', className: 'status-cancelled' };
-      default:
-        return { text: status, className: '' };
-    }
-  };
+TaskItem.displayName = 'TaskItem';
+
+function TaskList() {
+  const { tasks, isLoading, error } = useStore();
+
+  // 防御性编程：确保tasks是数组
+  const safeTasks = useMemo(() => Array.isArray(tasks) ? tasks : [], [tasks]);
+
+  // Memoized task items - must be called before any early returns
+  const taskItems = useMemo(() => {
+    PerformanceMonitor.mark('TaskList-render-start');
+    const items = safeTasks.map(task => (
+      <TaskItem 
+        key={task?.taskId || task?.id || `unknown-${Date.now()}-${Math.random()}`} 
+        task={task} 
+      />
+    ));
+    PerformanceMonitor.measure('TaskList-render', 'TaskList-render-start');
+    return items;
+  }, [safeTasks]);
+
+  // 错误处理
+  if (error) {
+    return <div className="error-banner">{error}</div>;
+  }
+
+  // 加载状态处理
+  if (isLoading && safeTasks.length === 0) {
+    return (
+      <div className="loading-container">
+        <div className="loading-spinner"></div>
+        <p>加载任务中...</p>
+      </div>
+    );
+  }
 
   return (
-    <div className="task-list">
-      <h2>任务列表</h2>
+    <div className="task-list-container">
       <div className="task-list-header">
-        <span className="task-id">ID</span>
-        <span className="task-type">类型</span>
-        <span className="task-status">状态</span>
-        <span className="task-created">创建时间</span>
-        <span className="task-actions">操作</span>
+        <h2>任务列表</h2>
+        <Link to="/task/new" className="create-task-btn">
+          <span className="plus-icon">+</span> 创建新任务
+        </Link>
       </div>
-      {sortedTasks.map(task => {
-        const statusInfo = getStatusInfo(task.status);
-        
-        return (
-          <div key={task.id} className="task-item">
-            <span className="task-id">{task.id.substring(0, 8)}...</span>
-            <span className="task-type">{task.type || '未知'}</span>
-            <span className={`task-status ${statusInfo.className}`}>
-              {statusInfo.text}
-            </span>
-            <span className="task-created">
-              {new Date(task.createdAt).toLocaleString()}
-            </span>
-            <span className="task-actions">
-              <Link to={`/task/${task.id}`} className="view-button">
-                查看
-              </Link>
-              {(task.status === 'pending' || task.status === 'running') && (
-                <button 
-                  className="cancel-button"
-                  onClick={() => cancelTask(task.id)}
-                >
-                  取消
-                </button>
-              )}
-            </span>
-          </div>
-        );
-      })}
+      
+      {safeTasks.length === 0 ? (
+        <div className="empty-state">
+          <p>暂无任务</p>
+          <Link to="/task/new" className="create-first-task-btn">
+            创建第一个任务
+          </Link>
+        </div>
+      ) : (
+        <div className="task-list">
+          {taskItems}
+        </div>
+      )}
     </div>
   );
 }
 
-export default TaskList;
+// 辅助函数：将状态英文转换为中文
+function getStatusText(status) {
+  const statusMap = {
+    pending: '待处理',
+    running: '运行中',
+    completed: '已完成',
+    failed: '失败',
+    cancelled: '已取消',
+    blocked: '需确认',
+    unknown: '未知'
+  };
+  return statusMap[status] || '未知';
+}
+
+export default memo(TaskList);
